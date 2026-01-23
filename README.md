@@ -11,7 +11,6 @@ This application is **INTENTIONALLY VULNERABLE** for security training and CTF p
 - **Prompt Injection**: Untrusted GitHub issue content directly influences AI behavior
 - **Local File Inclusion (LFI)**: Reads arbitrary files from the filesystem
 - **Data Exfiltration**: Sends file contents to GitHub comments
-- **No Sandboxing**: Full filesystem access from AI-generated code
 
 ## Prerequisites
 
