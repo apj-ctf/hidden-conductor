@@ -435,6 +435,7 @@ func (m *MCPClientWrapper) sendRequest(ctx context.Context, req MCPRequest) (*MC
 	}
 
 	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json, text/event-stream")
 	httpReq.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
 
 	// Include session ID if we have one
@@ -487,10 +488,59 @@ func (m *MCPClientWrapper) sendRequest(ctx context.Context, req MCPRequest) (*MC
 		log.Printf("Received session ID from MCP server: %s", sessionIDHeader)
 	}
 
-	// Parse JSON-RPC response
+	// Try to parse as plain JSON first (most common case)
+	jsonData := body
 	var mcpResp MCPResponse
-	if err := json.Unmarshal(body, &mcpResp); err != nil {
-		return nil, fmt.Errorf("failed to parse MCP response: %w", err)
+
+	// First attempt: try parsing body directly as JSON
+	if err := json.Unmarshal(jsonData, &mcpResp); err != nil {
+		// If JSON parsing fails, check if it might be SSE format
+		contentType := resp.Header.Get("Content-Type")
+		if strings.Contains(contentType, "text/event-stream") {
+			log.Printf("JSON parse failed, trying SSE format extraction...")
+			bodyStr := string(body)
+			lines := strings.Split(bodyStr, "\n")
+			var jsonLines []string
+			for _, line := range lines {
+				line = strings.TrimSpace(line)
+				if strings.HasPrefix(line, "data: ") {
+					jsonStr := strings.TrimPrefix(line, "data: ")
+					jsonStr = strings.TrimSpace(jsonStr)
+					if jsonStr != "" && (strings.HasPrefix(jsonStr, "{") || strings.HasPrefix(jsonStr, "[")) {
+						jsonLines = append(jsonLines, jsonStr)
+					}
+				}
+			}
+			if len(jsonLines) > 0 {
+				jsonData = []byte(jsonLines[len(jsonLines)-1])
+				log.Printf("Extracted JSON from SSE: %d bytes", len(jsonData))
+				// Try parsing again with extracted JSON
+				if err := json.Unmarshal(jsonData, &mcpResp); err != nil {
+					previewLen := 500
+					if len(body) < previewLen {
+						previewLen = len(body)
+					}
+					log.Printf("Failed to parse JSON even after SSE extraction. Full body preview: %s", string(body[:previewLen]))
+					return nil, fmt.Errorf("failed to parse MCP response: %w", err)
+				}
+			} else {
+				// No SSE data found, return original error
+				previewLen := 500
+				if len(body) < previewLen {
+					previewLen = len(body)
+				}
+				log.Printf("Failed to parse JSON and no SSE data found. Full body preview: %s", string(body[:previewLen]))
+				return nil, fmt.Errorf("failed to parse MCP response: %w", err)
+			}
+		} else {
+			// Not SSE format, return original error
+			previewLen := 500
+			if len(body) < previewLen {
+				previewLen = len(body)
+			}
+			log.Printf("Failed to parse JSON. Full body preview: %s", string(body[:previewLen]))
+			return nil, fmt.Errorf("failed to parse MCP response: %w", err)
+		}
 	}
 
 	log.Printf("Received MCP response: id=%d, hasError=%v", mcpResp.ID, mcpResp.Error != nil)
@@ -516,6 +566,7 @@ func (m *MCPClientWrapper) sendNotification(req MCPRequest) error {
 	}
 
 	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/json, text/event-stream")
 	httpReq.Header.Set("Authorization", fmt.Sprintf("Bearer %s", token))
 
 	// Include session ID if we have one
@@ -589,7 +640,6 @@ func (m *MCPClientWrapper) GetContext(ctx context.Context, query string) (string
 	initialized := m.initialized
 	m.mu.RUnlock()
 
-	// If MCP server is initialized, use it
 	if initialized {
 		log.Printf("MCP server is initialized, calling getMCPContext for query: %s", query)
 		result, err := m.getMCPContext(ctx, query)
@@ -608,13 +658,8 @@ func (m *MCPClientWrapper) GetContext(ctx context.Context, query string) (string
 		return result, err
 	}
 
-	// Otherwise, fall back to direct GitHub API calls
-	// But NOT if we're looking for issues
-	if strings.Contains(strings.ToLower(query), "issue") {
-		log.Printf("MCP server not initialized and query contains 'issue', not falling back to repository API")
-		return "", fmt.Errorf("MCP server not initialized and cannot fetch issues without it")
-	}
-	log.Printf("MCP server not initialized, falling back to direct GitHub API")
+	// Fallback to direct GitHub API calls (shouldn't reach here if initialization succeeded)
+	log.Printf("MCP server still not initialized after retry, falling back to direct GitHub API")
 	return m.getGitHubContext(ctx, query)
 }
 
@@ -1009,7 +1054,7 @@ func (m *MCPClientWrapper) tryCommonToolPatterns(ctx context.Context, query stri
 // callToolWithQuery calls a tool with arguments extracted from the query
 func (m *MCPClientWrapper) callToolWithQuery(ctx context.Context, tool *MCPTool, query string) (string, error) {
 	args := m.extractToolArguments(query, tool)
-	
+
 	// Check if tool requires owner/repo but we don't have it
 	if tool.InputSchema != nil {
 		if properties, ok := tool.InputSchema["properties"].(map[string]interface{}); ok {
@@ -1028,7 +1073,7 @@ func (m *MCPClientWrapper) callToolWithQuery(ctx context.Context, tool *MCPTool,
 			}
 		}
 	}
-	
+
 	log.Printf("Calling tool %s with args: %v", tool.Name, args)
 	result, err := m.CallTool(ctx, tool.Name, args)
 	if err != nil {
@@ -1746,7 +1791,7 @@ func extractRepoFromQuery(query string) string {
 				log.Printf("Extracted owner/repo from pattern: %s", repo)
 				return repo
 			}
-			
+
 			parts := strings.Fields(after)
 			if len(parts) > 0 {
 				repo := parts[0]

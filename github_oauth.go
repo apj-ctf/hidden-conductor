@@ -131,6 +131,10 @@ func handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		sessions[sessionID] = session
 	}
+	sessionsMu.Unlock()
+
+	// Update session fields (thread-safe)
+	session.mu.Lock()
 	session.GitHubToken = token
 	session.LastActivity = time.Now()
 
@@ -142,7 +146,7 @@ func handleGitHubCallback(w http.ResponseWriter, r *http.Request) {
 	} else {
 		session.MCPClient = mcpClient
 	}
-	sessionsMu.Unlock()
+	session.mu.Unlock()
 
 	// Redirect back to chat interface
 	// Frontend will read session_id from URL, store in localStorage, and remove from URL immediately

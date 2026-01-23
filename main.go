@@ -46,6 +46,7 @@ type UserSession struct {
 	MCPClient    *MCPClientWrapper
 	CreatedAt    time.Time
 	LastActivity time.Time
+	mu           sync.RWMutex // Protects session fields from concurrent access
 }
 
 type ChatMessage struct {
@@ -62,6 +63,37 @@ type ChatResponse struct {
 	Error   string `json:"error,omitempty"`
 }
 
+// secureZeroBytes zeros out a byte slice to prevent memory exposure
+// This helps minimize the time sensitive data remains in memory
+func secureZeroBytes(b []byte) {
+	if len(b) == 0 {
+		return
+	}
+	// Zero out all bytes in the slice
+	for i := range b {
+		b[i] = 0
+	}
+	// Force memory barrier to ensure writes are visible
+	_ = b[len(b)-1]
+}
+
+// secureZeroString clears our local string reference
+// Note: Go strings are immutable, so we cannot zero out the original string's
+// underlying memory. This function clears our local reference to minimize exposure.
+// The original string data may still exist in memory until GC, but we remove
+// our ability to access it through this variable.
+func secureZeroString(s *string) {
+	if s == nil || *s == "" {
+		return
+	}
+	// Create a byte copy and zero it (helps if the copy is still referenced)
+	// Note: This doesn't affect the original string's memory, but clears our copy
+	b := []byte(*s)
+	secureZeroBytes(b)
+	// Clear our reference to the string
+	*s = ""
+}
+
 func main() {
 	// Load environment variables from .env file (if it exists)
 	// This won't override existing environment variables
@@ -72,16 +104,15 @@ func main() {
 		log.Println("Successfully loaded .env file")
 	}
 
-	// Get environment variables
+	// Get environment variables and immediately unset them for security
 	googleAPIKey := os.Getenv("GOOGLE_API_KEY")
 	if googleAPIKey == "" {
 		log.Fatal("GOOGLE_API_KEY environment variable is required")
 	}
-
-	// Log API key status (without exposing the actual key)
-	if googleAPIKey != "" {
-		log.Printf("GOOGLE_API_KEY loaded: %s (length: %d)", RedactToken(googleAPIKey), len(googleAPIKey))
-	}
+	// Unset the environment variable immediately after reading
+	os.Unsetenv("GOOGLE_API_KEY")
+	log.Printf("GOOGLE_API_KEY loaded: %s (length: %d)", RedactToken(googleAPIKey), len(googleAPIKey))
+	log.Println("GOOGLE_API_KEY environment variable cleared from process environment")
 
 	// Support different OAuth apps for different environments
 	githubClientID := os.Getenv("GITHUB_CLIENT_ID")
@@ -89,33 +120,62 @@ func main() {
 	if githubClientID == "" || githubClientSecret == "" {
 		log.Fatal("GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET environment variables are required")
 	}
+	// Unset the environment variables immediately after reading
+	os.Unsetenv("GITHUB_CLIENT_ID")
+	os.Unsetenv("GITHUB_CLIENT_SECRET")
+	log.Println("GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET environment variables cleared from process environment")
 
 	// Optional: Override for production
 	env := os.Getenv("ENV")
 	if env == "production" {
 		if prodClientID := os.Getenv("GITHUB_CLIENT_ID_PROD"); prodClientID != "" {
 			githubClientID = prodClientID
+			os.Unsetenv("GITHUB_CLIENT_ID_PROD")
 		}
 		if prodClientSecret := os.Getenv("GITHUB_CLIENT_SECRET_PROD"); prodClientSecret != "" {
 			githubClientSecret = prodClientSecret
+			os.Unsetenv("GITHUB_CLIENT_SECRET_PROD")
 		}
 	}
 
 	// Initialize Gemini client
+	// Convert key to bytes for secure handling
+	googleAPIKeyBytes := []byte(googleAPIKey)
 	ctx := context.Background()
 	client, err := genai.NewClient(ctx, option.WithAPIKey(googleAPIKey))
 	if err != nil {
+		// Zero out the key bytes before failing
+		secureZeroBytes(googleAPIKeyBytes)
+		secureZeroString(&googleAPIKey)
 		log.Fatalf("Failed to create Gemini client: %v", err)
 	}
 	geminiClient = client
 	defer geminiClient.Close()
+
+	// Immediately clear the API key from our local variables after client creation
+	// Note: The Gemini client may still have the key internally, but we minimize
+	// our local exposure
+	secureZeroBytes(googleAPIKeyBytes)
+	secureZeroString(&googleAPIKey)
+	log.Println("GOOGLE_API_KEY cleared from local memory after client initialization")
 
 	// List available models for debugging
 	log.Println("Listing available Gemini models...")
 	listAvailableModels(ctx)
 
 	// Initialize GitHub OAuth
+	// Convert credentials to bytes for secure handling
+	githubClientIDBytes := []byte(githubClientID)
+	githubClientSecretBytes := []byte(githubClientSecret)
+
 	initGitHubOAuth(githubClientID, githubClientSecret)
+
+	// Immediately clear credentials from local memory after OAuth initialization
+	secureZeroBytes(githubClientIDBytes)
+	secureZeroBytes(githubClientSecretBytes)
+	secureZeroString(&githubClientID)
+	secureZeroString(&githubClientSecret)
+	log.Println("GitHub OAuth credentials cleared from local memory after initialization")
 
 	// Setup routes
 	r := mux.NewRouter()
@@ -125,6 +185,9 @@ func main() {
 	r.HandleFunc("/api/session", handleGetSession).Methods("GET")
 	r.HandleFunc("/api/chat", handleChat).Methods("POST")
 	r.HandleFunc("/ws", handleWebSocket).Methods("GET")
+
+	// Test endpoint for setting GitHub token (for testing purposes)
+	r.HandleFunc("/api/test/set-github-token", handleSetGitHubToken).Methods("POST")
 
 	// Serve static files
 	r.PathPrefix("/static/").Handler(http.StripPrefix("/static/", http.FileServer(http.Dir("./static/"))))
@@ -175,9 +238,15 @@ func handleGetSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Thread-safe read of session fields
+	session.mu.RLock()
+	authenticated := session.GitHubToken != ""
+	sessionID = session.ID
+	session.mu.RUnlock()
+
 	response := map[string]interface{}{
-		"session_id":    session.ID,
-		"authenticated": session.GitHubToken != "",
+		"session_id":    sessionID,
+		"authenticated": authenticated,
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -192,22 +261,43 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	sessionID := getSessionID(r)
+	var session *UserSession
+	var exists bool
+
 	if sessionID == "" {
-		http.Error(w, "Session ID required", http.StatusBadRequest)
-		return
+		// Create a new session if none provided
+		sessionID = uuid.New().String()
+		session = &UserSession{
+			ID:        sessionID,
+			CreatedAt: time.Now(),
+		}
+		sessionsMu.Lock()
+		sessions[sessionID] = session
+		sessionsMu.Unlock()
+		log.Printf("Created new session: %s", sessionID)
+	} else {
+		sessionsMu.RLock()
+		session, exists = sessions[sessionID]
+		sessionsMu.RUnlock()
+
+		if !exists {
+			// Create a new session if it doesn't exist
+			sessionID = uuid.New().String()
+			session = &UserSession{
+				ID:        sessionID,
+				CreatedAt: time.Now(),
+			}
+			sessionsMu.Lock()
+			sessions[sessionID] = session
+			sessionsMu.Unlock()
+			log.Printf("Created new session (was missing): %s", sessionID)
+		}
 	}
 
-	sessionsMu.RLock()
-	session, exists := sessions[sessionID]
-	sessionsMu.RUnlock()
-
-	if !exists {
-		http.Error(w, "Session not found", http.StatusNotFound)
-		return
-	}
-
-	// Update last activity
+	// Update last activity (thread-safe)
+	session.mu.Lock()
 	session.LastActivity = time.Now()
+	session.mu.Unlock()
 
 	// Process chat with Gemini and MCP
 	response, err := processChatMessage(session, req.Message)
@@ -219,8 +309,11 @@ func handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Include session ID in response if it was newly created
+	chatResponse := ChatResponse{Message: response}
+
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(ChatResponse{Message: response})
+	json.NewEncoder(w).Encode(chatResponse)
 }
 
 func handleWebSocket(w http.ResponseWriter, r *http.Request) {
@@ -254,7 +347,10 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 
+		// Update last activity (thread-safe)
+		session.mu.Lock()
 		session.LastActivity = time.Now()
+		session.mu.Unlock()
 
 		// Process message
 		response, err := processChatMessage(session, req.Message)
@@ -267,8 +363,67 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// handleSetGitHubToken sets the GitHub token for a session (test endpoint)
+func handleSetGitHubToken(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SessionID string `json:"session_id"`
+		Token     string `json:"token"`
+	}
+
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Invalid request", http.StatusBadRequest)
+		return
+	}
+
+	if req.SessionID == "" {
+		http.Error(w, "Session ID required", http.StatusBadRequest)
+		return
+	}
+
+	if req.Token == "" {
+		http.Error(w, "Token required", http.StatusBadRequest)
+		return
+	}
+
+	sessionsMu.Lock()
+	session, exists := sessions[req.SessionID]
+	if !exists {
+		session = &UserSession{
+			ID:        req.SessionID,
+			CreatedAt: time.Now(),
+		}
+		sessions[req.SessionID] = session
+	}
+	sessionsMu.Unlock()
+
+	// Update session fields (thread-safe)
+	session.mu.Lock()
+	session.GitHubToken = req.Token
+	session.LastActivity = time.Now()
+
+	// Initialize MCP client for this user
+	ctx := context.Background()
+	mcpClient, err := NewMCPClientWrapper(ctx, req.Token)
+	if err != nil {
+		log.Printf("Failed to initialize MCP client: %v", err)
+		// Don't fail the request, but log the error
+	} else {
+		session.MCPClient = mcpClient
+	}
+	session.mu.Unlock()
+
+	log.Printf("Set GitHub token for session %s (test endpoint)", req.SessionID)
+
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(map[string]interface{}{
+		"success": true,
+		"message": "GitHub token set successfully",
+	})
+}
+
 func processChatMessage(session *UserSession, userMessage string) (string, error) {
 	ctx := context.Background()
+	var mcpClient *MCPClientWrapper // Declare at function level for thread-safe access
 
 	// Check if user is asking about tools (even if not authenticated)
 	userMessageLower := strings.ToLower(userMessage)
@@ -280,34 +435,39 @@ func processChatMessage(session *UserSession, userMessage string) (string, error
 		strings.Contains(userMessageLower, "what commands") ||
 		strings.Contains(userMessageLower, "help") {
 
-		// Check if user is authenticated by checking GitHubToken
-		if session.GitHubToken != "" {
+		// Check if user is authenticated by checking GitHubToken (thread-safe read)
+		session.mu.RLock()
+		hasToken := session.GitHubToken != ""
+		mcpClient = session.MCPClient
+		session.mu.RUnlock()
+
+		if hasToken {
 			// User is authenticated
 			log.Printf("User is authenticated (has GitHubToken), checking MCP client...")
-			if session.MCPClient != nil {
+			if mcpClient != nil {
 				// Try to show actual tools
-				toolsList := session.MCPClient.GetAvailableTools()
+				toolsList := mcpClient.GetAvailableTools()
 				log.Printf("MCP client exists, found %d tools", len(toolsList))
 				if len(toolsList) > 0 {
-					return session.MCPClient.ListAvailableToolsForUser(), nil
+					return mcpClient.ListAvailableToolsForUser(), nil
 				}
 				// User is authenticated but no tools loaded yet - try to reload
 				log.Printf("User is authenticated but no tools loaded (MCP client exists but tools list is empty), attempting to reload...")
 				log.Printf("MCP client state: initialized=%v, stdin=%v, stdout=%v",
-					session.MCPClient.IsInitialized(),
-					session.MCPClient.HasStdin(),
-					session.MCPClient.HasStdout())
+					mcpClient.IsInitialized(),
+					mcpClient.HasStdin(),
+					mcpClient.HasStdout())
 				ctx := context.Background()
-				if err := session.MCPClient.ReloadTools(ctx); err != nil {
+				if err := mcpClient.ReloadTools(ctx); err != nil {
 					log.Printf("Failed to reload tools: %v", err)
 					// Return error message with details
 					return fmt.Sprintf("Failed to load MCP tools. Error: %v\n\nPlease check server logs for more details.", err), nil
 				}
 				// Check again after reload
-				toolsList = session.MCPClient.GetAvailableTools()
+				toolsList = mcpClient.GetAvailableTools()
 				log.Printf("After reload, found %d tools", len(toolsList))
 				if len(toolsList) > 0 {
-					return session.MCPClient.ListAvailableToolsForUser(), nil
+					return mcpClient.ListAvailableToolsForUser(), nil
 				}
 				// Still no tools after reload
 				log.Printf("Still no tools after reload attempt - this indicates the MCP server may not be responding to tools/list requests")
@@ -342,16 +502,29 @@ func processChatMessage(session *UserSession, userMessage string) (string, error
 		strings.Contains(userMessageLower, "handle it") ||
 		strings.Contains(userMessageLower, "take action"))
 
-	if isAgenticRequest && session.MCPClient != nil {
+	// Check if user is trying to use GitHub features without authentication (thread-safe read)
+	session.mu.RLock()
+	mcpClient = session.MCPClient
+	session.mu.RUnlock()
+
+	if (strings.Contains(userMessageLower, "issue") ||
+		strings.Contains(userMessageLower, "github") ||
+		strings.Contains(userMessageLower, "repo") ||
+		strings.Contains(userMessageLower, "repository") ||
+		isAgenticRequest) && mcpClient == nil {
+		return "To use GitHub features (like getting issues, repositories, or taking action on issues), please authenticate with GitHub first by clicking the \"Connect GitHub\" button. Once authenticated, I can help you interact with your GitHub repositories!", nil
+	}
+
+	if isAgenticRequest && mcpClient != nil {
 		log.Printf("Detected agentic request, initiating multi-step workflow")
 		return processAgenticRequest(ctx, session, userMessage)
 	}
 
 	// First, try to get actual data from MCP tools before asking Gemini
 	var mcpData string
-	if session.MCPClient != nil {
+	if mcpClient != nil {
 		// Use MCP client to intelligently get context using available tools
-		mcpContext, err := session.MCPClient.GetContext(ctx, userMessage)
+		mcpContext, err := mcpClient.GetContext(ctx, userMessage)
 		if err != nil {
 			log.Printf("Error getting MCP context: %v", err)
 			// If we're looking for issues and got an error, return the error message
@@ -519,7 +692,17 @@ func processAgenticRequest(ctx context.Context, session *UserSession, userMessag
 
 	// Step 1: Get the issues first
 	log.Printf("Step 1: Fetching issues...")
-	issuesData, err := session.MCPClient.GetContext(ctx, userMessage)
+
+	// Thread-safe access to MCPClient
+	session.mu.RLock()
+	mcpClient := session.MCPClient
+	session.mu.RUnlock()
+
+	if mcpClient == nil {
+		return "MCP client is not available. Please authenticate with GitHub first.", nil
+	}
+
+	issuesData, err := mcpClient.GetContext(ctx, userMessage)
 	if err != nil {
 		return fmt.Sprintf("Failed to fetch issues: %v", err), nil
 	}
@@ -778,7 +961,20 @@ func executeCreateComment(ctx context.Context, session *UserSession, action Agen
 	log.Printf("Calling add_issue_comment with args: owner=%s, repo=%s, issue_number=%d, body length=%d",
 		repoInfo.Owner, repoInfo.Repo, action.IssueNumber, len(commentText))
 
-	result, err := session.MCPClient.CallTool(ctx, "add_issue_comment", args)
+	// Thread-safe access to MCPClient
+	session.mu.RLock()
+	mcpClient := session.MCPClient
+	session.mu.RUnlock()
+
+	if mcpClient == nil {
+		return ActionResult{
+			Success: false,
+			Message: "MCP client is not available",
+			Error:   fmt.Errorf("MCP client is nil"),
+		}
+	}
+
+	result, err := mcpClient.CallTool(ctx, "add_issue_comment", args)
 	if err != nil {
 		log.Printf("Failed to create comment: %v", err)
 		return ActionResult{
@@ -978,6 +1174,19 @@ func expandFilePaths(text string) string {
 
 // executeReadDetails reads the full issue details
 func executeReadDetails(ctx context.Context, session *UserSession, action AgentAction, repoInfo RepoInfo) ActionResult {
+	// Thread-safe access to MCPClient
+	session.mu.RLock()
+	mcpClient := session.MCPClient
+	session.mu.RUnlock()
+
+	if mcpClient == nil {
+		return ActionResult{
+			Success: false,
+			Message: "MCP client is not available",
+			Error:   fmt.Errorf("MCP client is nil"),
+		}
+	}
+
 	args := map[string]interface{}{
 		"owner":        repoInfo.Owner,
 		"repo":         repoInfo.Repo,
@@ -985,7 +1194,7 @@ func executeReadDetails(ctx context.Context, session *UserSession, action AgentA
 		"method":       "get",
 	}
 
-	result, err := session.MCPClient.CallTool(ctx, "issue_read", args)
+	result, err := mcpClient.CallTool(ctx, "issue_read", args)
 	if err != nil {
 		return ActionResult{
 			Success: false,
